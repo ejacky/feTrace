@@ -4,6 +4,10 @@
   },
   "scripts": {
     "prepare": "husky",
-    "test": "node -e \"console.log('No tests');\""
+    "test": "node -e \"console.log('No tests');\"",
+    "dev": "node scripts/dev.js start",
+    "dev:stop": "node scripts/dev.js stop",
+    "dev:status": "node scripts/dev.js status",
+    "dev:logs": "node scripts/dev.js logs"
   }
 }
