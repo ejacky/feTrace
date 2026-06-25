@@ -17,8 +17,13 @@ const DOM = {
 // 常量与配置
 const SUGGEST_LIMIT = 60;
 const PLAY_INTERVAL_MS = 1800;
+const MAP_TILE_ERROR_THRESHOLD = 2; // 连续失败 2 张瓦片即切换
+const MAP_LOAD_TIMEOUT_MS = 8000;   // 8 秒未加载成功视为超时
 
-// 地图初始化（保持原逻辑）
+// 地图默认坐标系：wgs84（兼容 Carto/OSM）；gcj02 需配合 GeoQ/高德底图
+const DEFAULT_COORD_SYSTEM = window.FETRACE_COORD_SYSTEM || 'wgs84';
+
+// 地图初始化
 function initMap() {
   DOM.status.textContent = '初始化地图...';
   state.map = L.map('map', { zoomControl: false });
@@ -27,45 +32,107 @@ function initMap() {
   // 支持通过全局覆盖（如在 index.html 里 window.FETRACE_TILE_URL = '...'）
   const overrideUrl = window.FETRACE_TILE_URL;
 
-  const providers = overrideUrl ? [
-    { url: overrideUrl, options: { maxZoom: 19, attribution: '' } }
-  ] : [
-    // 1) OSM 官方（可能国内不可达）
+  // 默认 WGS-84 底图方案（国内可访问 + 国际通用）
+  const wgs84Providers = [
     {
-      url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
-      options: { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }
-    },
-    // 2) Carto 底图（通常国内可访问）
-    {
+      name: 'CartoDB Positron',
       url: 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',
       options: { maxZoom: 19, attribution: '&copy; CARTO' }
     },
-    // 3) GeoQ（ArcGIS 瓦片，国内可访问；注意许可），HTTP
     {
-      url: 'http://map.geoq.cn/arcgis/rest/services/ChinaOnlineStreetPurplishBlue/MapServer/tile/{z}/{y}/{x}',
+      name: 'OpenStreetMap',
+      url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+      options: { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }
+    }
+  ];
+
+  // GCJ-02 底图方案（国内坐标系，需配合坐标转换使用）
+  const gcj02Providers = [
+    {
+      name: 'GeoQ 中国在线地图',
+      url: 'https://map.geoq.cn/arcgis/rest/services/ChinaOnlineStreetPurplishBlue/MapServer/tile/{z}/{y}/{x}',
       options: { maxZoom: 18, attribution: 'Map © GeoQ' }
     }
   ];
 
+  const providers = overrideUrl
+    ? [{ name: '自定义', url: overrideUrl, options: { maxZoom: 19, attribution: '' } }]
+    : (DEFAULT_COORD_SYSTEM === 'gcj02' ? gcj02Providers : wgs84Providers);
+
   let idx = 0;
   let errors = 0;
-  let tiles = L.tileLayer(providers[idx].url, providers[idx].options);
+  let loadedCount = 0;
+  let loadTimeout = null;
+  let tiles = null;
+
+  function createRetryOverlay() {
+    let overlay = document.getElementById('map-retry-overlay');
+    if (!overlay) {
+      overlay = document.createElement('div');
+      overlay.id = 'map-retry-overlay';
+      overlay.className = 'map-retry-overlay';
+      overlay.innerHTML = `
+        <div class="map-retry-box">
+          <div>地图加载失败，可能是网络原因</div>
+          <button id="map-retry-btn">重新加载地图</button>
+        </div>
+      `;
+      document.querySelector('.map-wrap').appendChild(overlay);
+      document.getElementById('map-retry-btn').addEventListener('click', () => {
+        overlay.remove();
+        initMap();
+      });
+    }
+  }
+
+  function removeRetryOverlay() {
+    const overlay = document.getElementById('map-retry-overlay');
+    if (overlay) overlay.remove();
+  }
+
+  function switchProvider() {
+    if (idx >= providers.length - 1) {
+      DOM.status.textContent = '所有地图源均不可用';
+      createRetryOverlay();
+      return;
+    }
+    try { state.map.removeLayer(tiles); } catch (_) {}
+    idx += 1;
+    errors = 0;
+    loadedCount = 0;
+    tiles = L.tileLayer(providers[idx].url, providers[idx].options);
+    tiles.on('tileerror', onTileError);
+    tiles.on('tileload', onTileLoad);
+    tiles.addTo(state.map);
+    DOM.status.textContent = `已切换地图源：${providers[idx].name}`;
+  }
+
+  function onTileError() {
+    errors += 1;
+    if (errors >= MAP_TILE_ERROR_THRESHOLD) {
+      switchProvider();
+    }
+  }
+
+  function onTileLoad() {
+    loadedCount += 1;
+    if (loadedCount >= 2) {
+      DOM.status.textContent = '地图加载成功';
+      removeRetryOverlay();
+      clearTimeout(loadTimeout);
+    }
+  }
+
+  tiles = L.tileLayer(providers[idx].url, providers[idx].options);
+  tiles.on('tileerror', onTileError);
+  tiles.on('tileload', onTileLoad);
   tiles.addTo(state.map);
 
-  tiles.on('tileerror', () => {
-    errors += 1;
-    // 连续一定数量的失败则切换底图源
-    if (errors >= 4 && idx < providers.length - 1) {
-      try { state.map.removeLayer(tiles); } catch (_) {}
-      idx += 1;
-      tiles = L.tileLayer(providers[idx].url, providers[idx].options);
-      tiles.addTo(state.map);
-      errors = 0;
-      DOM.status.textContent = '已切换地图底图源（国内可访问）';
+  loadTimeout = setTimeout(() => {
+    if (loadedCount < 2) {
+      switchProvider();
     }
-  });
-
-  DOM.status.textContent = '地图加载成功';
+  }, MAP_LOAD_TIMEOUT_MS);
 }
 
 function getMarkerIcon(selected = false) {
